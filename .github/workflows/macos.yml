@@ -1,0 +1,17 @@
+name: macOS
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rust formatting and Swift ABI
+        run: |
+          cargo fmt --all -- --check
+          ./scripts/build.sh --test-core
+      - name: Build and verify the application
+        run: ./scripts/build.sh
