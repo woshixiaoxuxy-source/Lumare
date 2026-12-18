@@ -48,14 +48,15 @@ struct MovieEdit {
         return MovieEdit(asset: copy, info: info)
     }
 
-    func export(to url: URL, options: ExportOptions = ExportOptions(), progress: @escaping @MainActor (Double) -> Void) async throws {
+    func export(to url: URL, options: ExportOptions = ExportOptions(),
+                preparedScaler: FrameScaler? = nil, progress: @escaping @MainActor (Double) -> Void) async throws {
         guard !FileManager.default.fileExists(atPath: url.path) else { throw MovieError.exists }
         // Publish only a finished movie. A same-directory move refuses collisions.
         let staging = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).mp4")
         defer { try? FileManager.default.removeItem(at: staging) }
         try Task.checkCancellation()
         if options.custom {
-            try await encode(options, to: staging, progress: progress)
+            try await encode(options, to: staging, preparedScaler: preparedScaler, progress: progress)
         } else {
             guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality),
                   session.supportedFileTypes.contains(.mp4) else { throw MovieError.export }
