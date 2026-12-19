@@ -19,20 +19,21 @@ Swift 在主线程用 App/Bridge.h 调用 Rust。Rust 检查倒计时、帧率�
 
 ## 采集与声音
 
-Swift 对接系统授权、窗口列表、ScreenCaptureKit 和 SCRecordingOutput。系统声音的开关来自 Rust 会话掩码的第 0 位，麦克风来自第 1 位。系统录音与麦克风授权分开，麦克风选择不跨进程自动开启。录制范围由系统内容过滤器决定。窗口画面与应用音频的粒度不同，同一浏览器的其他标签页可能出声。
+Swift 对接系统授权、窗口列表、ScreenCaptureKit 和 AVFoundation。关闭麦克风时沿用 SCRecordingOutput。开启麦克风时，MicrophoneRecording 按采集时间戳对齐两路声音，转换为 48 kHz 双声道，麦克风放大 4 倍（约 +12 dB），系统声音保持原增益。混音后按 10 ms 分块限制峰值，AVAssetWriter 实时写入 H.264 和 AAC。系统声音的开关来自 Rust 会话掩码的第 0 位，麦克风来自第 1 位。系统录音与麦克风授权分开，麦克风选择不跨进程自动开启。录制范围由系统内容过滤器决定。窗口画面与应用音频的粒度不同，同一浏览器的其他标签页可能出声。
 
 | 系统声音 | 麦克风 | 文件预期 |
 |---|---|---|
 | 关 | 关 | 仅画面 |
 | 开 | 关 | 画面和内部播放声 |
 | 关 | 开 | 画面和指定麦克风 |
-| 开 | 开 | 画面、内部播放声与讲解，交给系统封装 |
+| 开 | 开 | 画面、内部播放声与讲解，混合为一条音轨 |
 
 ## 校验层次
 
 1. cargo test 检查 Rust 生命周期、尺寸、路径约束和 MP4 结构解析。scripts/build.sh --test-core 还会运行 Swift 跨语言调用。
 2. Rust 通过文件偏移跳过大块媒体数据，检查非分片 MP4 中非空的音视频样本表。未知结构返回 -1，不据此认定文件损坏。存在音轨无法证明里面有声。
 3. tests/media 下的独立工具实际解码数据，适合对合成样例和本机录制文件做复核。双源混合录音需用不同的测试音和口述内容分别辨认。
-4. 授权交互、窗口消失、麦克风热插拔和长录制需要在图形会话内测试。CI 不申请系统隐私权限。
+4. 构建后运行 `bash tests/microphone.sh`，用合成信号和 ffmpeg 解码验证增益、混音及峰值。
+5. 授权交互、窗口消失、麦克风热插拔和长录制需要在图形会话内测试。CI 不申请系统隐私权限。
 
 参考 [Apple 的录屏示例](https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-in-macos) 和 [WWDC24 的录制接口说明](https://developer.apple.com/videos/play/wwdc2024/10088/)。

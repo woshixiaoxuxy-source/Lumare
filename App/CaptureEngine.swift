@@ -94,7 +94,7 @@ private final class CaptureDelegateProxy: NSObject, SCStreamDelegate, SCRecordin
     }
 }
 
-/// Manages ScreenCaptureKit source discovery and direct MP4 recording via `SCRecordingOutput`.
+/// Manages ScreenCaptureKit source discovery and MP4 recording.
 @MainActor
 final class CaptureEngine {
     private static let ignoredWindowBundleIDs: Set<String> = [
@@ -110,6 +110,7 @@ final class CaptureEngine {
     ]
 
     private var activeStream: SCStream?
+    private var microphoneRecording: MicrophoneRecording?
     private var activeRecordingOutput: SCRecordingOutput?
     private var delegateProxy: CaptureDelegateProxy?
     private var activeSessionID: UInt64?
@@ -322,23 +323,40 @@ final class CaptureEngine {
         recordingConfig.outputFileType = .mp4
         recordingConfig.videoCodecType = .h264
 
-        let proxy = CaptureDelegateProxy(sessionID: request.sessionID) { [weak self] event in
+        let receive: @Sendable (CaptureEngineEvent) -> Void = { [weak self] event in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if case .streamDidStop(let id, _) = event, self.activeSessionID == id,
+                   let recording = self.microphoneRecording {
+                    recording.finish()
+                    return
+                }
                 self.onEvent?(event)
             }
         }
 
-        let recordingOutput = SCRecordingOutput(configuration: recordingConfig, delegate: proxy)
+        let proxy = CaptureDelegateProxy(sessionID: request.sessionID, onEvent: receive)
         let stream = SCStream(filter: filter, configuration: streamConfig, delegate: proxy)
 
         self.activeSessionID = request.sessionID
         self.delegateProxy = proxy
-        self.activeRecordingOutput = recordingOutput
         self.activeStream = stream
 
         do {
-            try stream.addRecordingOutput(recordingOutput)
+            if capturesMicrophone {
+                let output = try MicrophoneRecording(url: request.outputURL, width: normalized.width,
+                    height: normalized.height, sessionID: request.sessionID, event: receive)
+                microphoneRecording = output
+                try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
+                try stream.addStreamOutput(output, type: .microphone, sampleHandlerQueue: output.queue)
+                if capturesSystemAudio {
+                    try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: output.queue)
+                }
+            } else {
+                let output = SCRecordingOutput(configuration: recordingConfig, delegate: proxy)
+                activeRecordingOutput = output
+                try stream.addRecordingOutput(output)
+            }
             try await stream.startCapture()
             guard activeSessionID == request.sessionID else {
                 try? await stream.stopCapture()
@@ -355,20 +373,23 @@ final class CaptureEngine {
         )
     }
 
-    /// Stops capture so `SCRecordingOutput` flushes and finalizes the MP4 trailer.
+    /// Stop producing samples before draining the microphone mixer.
     func stopRecording() async throws {
         guard let stream = activeStream else { return }
+        let recording = microphoneRecording
         try await stream.stopCapture()
+        recording?.finish()
     }
 
     /// Releases stream and output references after completion or failure.
     func tearDown() {
-        if let stream = activeStream, let output = activeRecordingOutput {
+        if let stream = activeStream {
             // Finish callbacks can arrive while startCapture is still suspended.
             // Any best-effort stop here must only touch this local stream.
-            try? stream.removeRecordingOutput(output)
+            if let output = activeRecordingOutput { try? stream.removeRecordingOutput(output) }
             stream.stopCapture(completionHandler: nil)
         }
+        microphoneRecording = nil
         activeRecordingOutput = nil
         activeStream = nil
         delegateProxy = nil
