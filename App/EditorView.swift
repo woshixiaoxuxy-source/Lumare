@@ -214,6 +214,11 @@ struct ExportSettingsView: View {
                     Text(info.dimensions(options)).bold().foregroundStyle(LumareTheme.accent)
                 }
             }.monospacedDigit()
+            if info.canUpscale && info.fps > 30 {
+                Toggle("超分加速 · 限制到约 30 fps", isOn: $editor.options.limitUpscaleFPS)
+                    .toggleStyle(.switch).controlSize(.small)
+                    .disabled(!options.upscale)
+            }
             Divider()
             HStack {
                 Text(timecode(movie.seconds)).monospacedDigit()
@@ -238,7 +243,10 @@ struct ExportSettingsView: View {
             return "当前系统、设备或尺寸不支持 2× 超分。压缩后的实际大小取决于画面内容。"
         }
         if editor.options.upscale {
-            return "使用本机 Apple 模型增强细节，耗时和文件体积可能增加。估算大小仅供参考。"
+            if movie.info.frameRate(editor.options) < movie.info.fps {
+                return "减少超分和编码的帧数，保留原时长和音频。快速滚动和运动画面的流畅度会下降。"
+            }
+            return "使用本机 Apple 模型逐帧增强细节，保留原帧率。高分辨率视频导出可能较慢。"
         }
         switch editor.options.quality {
         case .high: return "适合保留录屏中的文字和细节。开启超分可将宽高各放大 2 倍。"

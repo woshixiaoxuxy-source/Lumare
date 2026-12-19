@@ -9,6 +9,7 @@ struct ExportOptions: Equatable {
     }
     var quality: Quality = .high
     var upscale = false
+    var limitUpscaleFPS = false
     var custom: Bool { upscale || quality != .high }
 }
 
@@ -51,9 +52,22 @@ struct VideoInfo {
         return "\((rotated ? height : width) * factor) × \((rotated ? width : height) * factor)"
     }
 
+    func makeScaler() throws -> FrameScaler {
+        #if compiler(>=6.2)
+        if #available(macOS 26, *), canUpscale {
+            return try SuperResolution(width: width, height: height)
+        }
+        #endif
+        throw MovieError.unsupported
+    }
+
+    func frameRate(_ options: ExportOptions) -> Double {
+        options.upscale && options.limitUpscaleFPS ? min(fps, 30) : fps
+    }
+
     func bitrate(_ options: ExportOptions) -> Int {
         let pixels = Double(width * height) * (options.upscale ? 4 : 1)
-        let baseline = pixels * max(24, fps) * (hevc ? 0.085 : 0.125)
+        let baseline = pixels * max(24, frameRate(options)) * (hevc ? 0.085 : 0.125)
         let ratio: Double
         switch options.quality {
         case .high: ratio = 1.35
@@ -72,18 +86,12 @@ struct VideoInfo {
 
 // Runs off the main actor. Each track pulls only when its writer can accept data.
 extension MovieEdit {
-    func encode(_ options: ExportOptions, to url: URL,
+    func encode(_ options: ExportOptions, to url: URL, preparedScaler: FrameScaler?,
                 progress: @escaping @MainActor (Double) -> Void) async throws {
         guard let track = asset.tracks(withMediaType: .video).first else { throw MovieError.invalid }
-        var scaler: FrameScaler?
-        if options.upscale {
-            #if compiler(>=6.2)
-            if #available(macOS 26, *), info.canUpscale {
-                scaler = try SuperResolution(width: info.width, height: info.height)
-            }
-            #endif
-            guard scaler != nil else { throw MovieError.unsupported }
-        }
+        let scaler = options.upscale ? try (preparedScaler ?? info.makeScaler()) : nil
+        let frameRate = info.frameRate(options)
+        let limitFrames = frameRate < info.fps
         let scale = options.upscale ? 2 : 1
         let reader = try AVAssetReader(asset: asset)
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
@@ -93,15 +101,30 @@ extension MovieEdit {
             kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String:Any]
         ])
         video.alwaysCopiesSampleData = false
-        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
+        var compression: [String: Any] = [
+            AVVideoAverageBitRateKey: info.bitrate(options),
+            AVVideoExpectedSourceFrameRateKey: Int(frameRate.rounded()),
+            AVVideoMaxKeyFrameIntervalDurationKey: 2
+        ]
+        var settings: [String: Any] = [
             AVVideoCodecKey: info.hevc ? AVVideoCodecType.hevc : .h264,
             AVVideoWidthKey: info.width * scale, AVVideoHeightKey: info.height * scale,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: info.bitrate(options),
-                AVVideoExpectedSourceFrameRateKey: Int(info.fps.rounded()),
-                AVVideoMaxKeyFrameIntervalDurationKey: 2
-            ]
-        ])
+            AVVideoCompressionPropertiesKey: compression
+        ]
+        #if arch(arm64)
+        // All custom modes, including high-bitrate 2×, can saturate the
+        // media engine. Request its speed preset without requiring hardware.
+        var accelerated = settings
+        accelerated[AVVideoEncoderSpecificationKey] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true
+        ]
+        compression[kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality as String] = true
+        accelerated[AVVideoCompressionPropertiesKey] = compression
+        if writer.canApply(outputSettings: accelerated, forMediaType: .video) {
+            settings = accelerated
+        }
+        #endif
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         var transform = track.preferredTransform
         transform.tx *= CGFloat(scale)
         transform.ty *= CGFloat(scale)
@@ -136,6 +159,8 @@ extension MovieEdit {
             throw reader.error ?? writer.error ?? MovieError.export
         }
         writer.startSession(atSourceTime: .zero)
+        let duration = seconds
+        var lastBucket: Int64?
         var finishedVideo = false
         var lastProgress = -1.0
         var wroteVideo = false
@@ -161,6 +186,13 @@ extension MovieEdit {
                     continue
                 }
                 let time = sample.presentationTimeStamp
+                if limitFrames {
+                    // Keep the first sample in each 1/30 s interval at its
+                    // original PTS, including across pauses in VFR recordings.
+                    let bucket = time.convertScale(30, method: .roundTowardNegativeInfinity).value
+                    if bucket == lastBucket { continue }
+                    lastBucket = bucket
+                }
                 guard let image = sample.imageBuffer else { throw MovieError.export }
                 let result: CVPixelBuffer
                 if let scaler {
@@ -175,7 +207,7 @@ extension MovieEdit {
                     throw writer.error ?? MovieError.export
                 }
                 wroteVideo = true
-                let fraction = min(0.99, max(0, time.seconds / seconds))
+                let fraction = min(0.99, max(0, time.seconds / duration))
                 if fraction - lastProgress >= 0.005 {
                     await progress(fraction)
                     lastProgress = fraction

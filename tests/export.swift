@@ -11,8 +11,11 @@ import AVFoundation
             print(name, movie.info)
             if name == "portrait" { precondition(movie.info.rotated) }
             var modes = [ExportOptions(quality: .balanced), ExportOptions(quality: .small)]
-            if movie.info.canUpscale {
+            if movie.info.canUpscale && name != "benchmark" {
                 modes += [ExportOptions(upscale: true), ExportOptions(quality: .balanced, upscale: true)]
+                if name == "motion" {
+                    modes.append(ExportOptions(upscale: true, limitUpscaleFPS: true))
+                }
             }
             if name == "audible_sine" {
                 let edited = try movie.cut(0.5...1, keep: false)
@@ -32,16 +35,24 @@ import AVFoundation
             }
             for (index,mode) in modes.enumerated() {
                 let url = results.appendingPathComponent("\(name)-\(index).mp4")
-                let start = Date()
-                try await movie.export(to: url, options: mode) { _ in }
+                let prepared = mode.limitUpscaleFPS ? try movie.info.makeScaler() : nil
+                let start = ContinuousClock.now
+                try await movie.export(to: url, options: mode, preparedScaler: prepared) { _ in }
+                let elapsed = start.duration(to: .now)
                 let output = try await MovieEdit.load(url)
-                print(url.lastPathComponent,output.seconds,output.info,Date().timeIntervalSince(start))
+                print(url.lastPathComponent, mode.quality.rawValue, output.seconds, output.info, elapsed)
+                if name == "benchmark" {
+                    let video = output.asset.tracks(withMediaType: .video).first!
+                    let formats = try await video.load(.formatDescriptions)
+                    precondition(formats.first?.mediaSubType == (movie.info.hevc ? .hevc : .h264))
+                }
                 precondition(output.info.dimensions(.init()) == movie.info.dimensions(mode))
                 precondition(output.info.audio == movie.info.audio)
                 if name == "audible_sine" && index < 2 {
                     precondition(output.info.sourceRate < movie.info.sourceRate)
                 }
-                precondition(abs(output.info.fps - movie.info.fps) < 0.1)
+                let expectedFPS = name == "motion" && mode.limitUpscaleFPS ? 30.0 : movie.info.fps
+                precondition(abs(output.info.fps - expectedFPS) < 0.1)
                 precondition(abs(output.seconds - movie.seconds) < 0.05)
             }
         }

@@ -36,7 +36,12 @@ final class EditorWindow: NSObject, NSWindowDelegate, ObservableObject {
     @Published var playing = false
     @Published var error: String?
     @Published var saved: URL?
-    @Published var options = ExportOptions()
+    @Published var options = ExportOptions() {
+        didSet {
+            if options.upscale != oldValue.upscale { prepareScaler() }
+        }
+    }
+    private var warmup: Task<FrameScaler, Error>?
     @Published var progress: Double?
     private var history: [(MovieEdit, ClosedRange<Double>)] = []
     private var observer: Any?
@@ -142,6 +147,18 @@ final class EditorWindow: NSObject, NSWindowDelegate, ObservableObject {
         selection = range
     }
 
+    // One processor per sheet. Start loading while the user picks a
+    // destination, then transfer it exclusively to the export task.
+    private func prepareScaler() {
+        warmup?.cancel()
+        warmup = nil
+        guard options.upscale, let info = movie?.info else { return }
+        warmup = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try info.makeScaler()
+        }
+    }
+
     func save() {
         guard let movie, exportTask == nil else { return }
         player.pause()
@@ -155,15 +172,25 @@ final class EditorWindow: NSObject, NSWindowDelegate, ObservableObject {
         settings.frame.size = settings.fittingSize
         panel.accessoryView = settings
         panel.message = "导出当前完整时间轴。请使用新的文件名。"
+        prepareScaler()
         panel.beginSheetModal(for: window) { [weak self] response in
-            guard let self, response == .OK, let target = panel.url else { return }
+            guard let self else { return }
+            let warmup = self.warmup
+            self.warmup = nil
+            guard response == .OK, let target = panel.url else {
+                warmup?.cancel()
+                return
+            }
             let options = self.options
             self.progress = 0
             self.saved = nil
             self.exportTask = Task {
                 defer { self.progress = nil; self.exportTask = nil }
                 do {
-                    try await movie.export(to: target, options: options) { self.progress = $0 }
+                    let scaler = try await warmup?.value
+                    try await movie.export(to: target, options: options, preparedScaler: scaler) {
+                        self.progress = $0
+                    }
                     self.saved = target
                     NSWorkspace.shared.activateFileViewerSelecting([target])
                 } catch {
